@@ -45,7 +45,7 @@ pub(crate) struct Pos {
     path: String,
 }
 
-/// The input location that an error occured.
+/// The input location that an error occurred.
 #[derive(Debug)]
 pub struct Location {
     index: usize,

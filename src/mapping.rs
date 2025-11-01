@@ -192,7 +192,7 @@ impl Mapping {
     }
 
     /// Returns a double-ended iterator visiting all key-value pairs in order of
-    /// insertion. Iterator element type is `(&'a Value, &'a mut ValuE)`.
+    /// insertion. Iterator element type is `(&'a Value, &'a mut Value)`.
     #[inline]
     pub fn iter_mut(&mut self) -> IterMut<'_> {
         IterMut {
