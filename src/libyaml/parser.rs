@@ -1,21 +1,23 @@
-use crate::libyaml::cstr::{self, CStr};
+use crate::libyaml::debug;
 use crate::libyaml::error::{Error, Mark, Result};
 use crate::libyaml::tag::Tag;
-use crate::libyaml::util::Owned;
+use crate::libyaml::util::SliceRefStorage;
+use libyaml_safer::{
+    Encoding, Event as SaferEvent, EventData as SaferEventData, Parser as SaferParser,
+    ScalarStyle as SaferScalarStyle,
+};
 use std::borrow::Cow;
 use std::fmt::{self, Debug};
-use std::mem::MaybeUninit;
-use std::ptr::{addr_of_mut, NonNull};
-use std::slice;
-use unsafe_libyaml as sys;
 
 pub(crate) struct Parser<'input> {
-    pin: Owned<ParserPinned<'input>>,
-}
-
-struct ParserPinned<'input> {
-    sys: sys::yaml_parser_t,
+    safer_parser: SaferParser<'input>,
     input: Cow<'input, [u8]>,
+    // For owned data, store the Box directly so it's automatically freed on drop
+    // The reference we get from it will be valid as long as the Box is alive
+    _owned_data: Option<Box<[u8]>>,
+    // Store the slice reference in a way that allows getting mutable reference
+    // This must live as long as the parser so libyaml_safer can modify it
+    _slice_storage: SliceRefStorage<'input>,
 }
 
 #[derive(Debug)]
@@ -66,98 +68,129 @@ pub(crate) enum ScalarStyle {
 
 impl<'input> Parser<'input> {
     pub fn new(input: Cow<'input, [u8]>) -> Parser<'input> {
-        let owned = Owned::<ParserPinned>::new_uninit();
-        let pin = unsafe {
-            let parser = addr_of_mut!((*owned.ptr).sys);
-            if sys::yaml_parser_initialize(parser).fail {
-                panic!("malloc error: {}", Error::parse_error(parser));
+        let mut safer_parser = SaferParser::new();
+        safer_parser.set_encoding(Encoding::Utf8);
+
+        // Handle owned vs borrowed data differently
+        // For owned data, store the Box directly and get a reference from it
+        let (owned_data, input_cow, slice_storage) = match input {
+            Cow::Borrowed(b) => {
+                // Create storage for the slice reference and get mutable reference
+                // The storage must live as long as the parser
+                let (slice_storage, slice_ref_mut) = SliceRefStorage::new(b);
+                // libyaml_safer will store this and modify the inner &[u8] to track progress
+                safer_parser.set_input_string(slice_ref_mut);
+                (None, Cow::Borrowed(b), slice_storage)
             }
-            sys::yaml_parser_set_encoding(parser, sys::YAML_UTF8_ENCODING);
-            sys::yaml_parser_set_input_string(parser, input.as_ptr(), input.len() as u64);
-            addr_of_mut!((*owned.ptr).input).write(input);
-            Owned::assume_init(owned)
+            Cow::Owned(o) => {
+                // Convert to Box and store it directly (no leak needed)
+                let boxed = o.into_boxed_slice();
+                // Get a reference from the Box - this will be valid as long as the Box is alive
+                let boxed_ref: &[u8] = &*boxed;
+                // Extend lifetime to 'input - safe because we store the Box in the parser
+                // and ensure it lives as long as the parser
+                let extended: &'input [u8] =
+                    unsafe { std::mem::transmute::<&[u8], &'input [u8]>(boxed_ref) };
+                // Create storage for the slice reference and get mutable reference
+                // The storage must live as long as the parser
+                let (slice_storage, slice_ref_mut) = SliceRefStorage::new(extended);
+                // libyaml_safer will store this and modify the inner &[u8] to track progress
+                safer_parser.set_input_string(slice_ref_mut);
+                // Store the original input bytes for repr calculation
+                let input_cow = Cow::Owned(extended.to_vec());
+                (Some(boxed), input_cow, slice_storage)
+            }
         };
-        Parser { pin }
+
+        Parser {
+            safer_parser,
+            input: input_cow,
+            _owned_data: owned_data,
+            _slice_storage: slice_storage,
+        }
     }
 
     pub fn next(&mut self) -> Result<(Event<'input>, Mark)> {
-        let mut event = MaybeUninit::<sys::yaml_event_t>::uninit();
-        unsafe {
-            let parser = addr_of_mut!((*self.pin.ptr).sys);
-            if (&(*parser)).error != sys::YAML_NO_ERROR {
-                return Err(Error::parse_error(parser));
+        match self.safer_parser.parse() {
+            Ok(safer_event) => {
+                let mark = Mark::from_safer_mark(safer_event.start_mark);
+                let event = convert_event(safer_event, &self.input)?;
+                Ok((event, mark))
             }
-            let event = event.as_mut_ptr();
-            if sys::yaml_parser_parse(parser, event).fail {
-                return Err(Error::parse_error(parser));
-            }
-            let ret = convert_event(&*event, &(*self.pin.ptr).input);
-            let mark = Mark {
-                sys: (*event).start_mark,
-            };
-            sys::yaml_event_delete(event);
-            Ok((ret, mark))
+            Err(err) => Err(Error::from_safer_error(err)),
         }
     }
 }
 
-unsafe fn convert_event<'input>(
-    sys: &sys::yaml_event_t,
+fn convert_event<'input>(
+    safer_event: SaferEvent,
     input: &Cow<'input, [u8]>,
-) -> Event<'input> {
-    match sys.type_ {
-        sys::YAML_STREAM_START_EVENT => Event::StreamStart,
-        sys::YAML_STREAM_END_EVENT => Event::StreamEnd,
-        sys::YAML_DOCUMENT_START_EVENT => Event::DocumentStart,
-        sys::YAML_DOCUMENT_END_EVENT => Event::DocumentEnd,
-        sys::YAML_ALIAS_EVENT => {
-            Event::Alias(unsafe { optional_anchor(sys.data.alias.anchor) }.unwrap())
+) -> Result<Event<'input>> {
+    match safer_event.data {
+        SaferEventData::StreamStart { .. } => Ok(Event::StreamStart),
+        SaferEventData::StreamEnd => Ok(Event::StreamEnd),
+        SaferEventData::DocumentStart { .. } => Ok(Event::DocumentStart),
+        SaferEventData::DocumentEnd { .. } => Ok(Event::DocumentEnd),
+        SaferEventData::Alias { anchor } => {
+            Ok(Event::Alias(Anchor(anchor.into_bytes().into_boxed_slice())))
         }
-        sys::YAML_SCALAR_EVENT => Event::Scalar(Scalar {
-            anchor: unsafe { optional_anchor(sys.data.scalar.anchor) },
-            tag: unsafe { optional_tag(sys.data.scalar.tag) },
-            value: Box::from(unsafe {
-                slice::from_raw_parts(sys.data.scalar.value, sys.data.scalar.length as usize)
-            }),
-            style: match unsafe { sys.data.scalar.style } {
-                sys::YAML_PLAIN_SCALAR_STYLE => ScalarStyle::Plain,
-                sys::YAML_SINGLE_QUOTED_SCALAR_STYLE => ScalarStyle::SingleQuoted,
-                sys::YAML_DOUBLE_QUOTED_SCALAR_STYLE => ScalarStyle::DoubleQuoted,
-                sys::YAML_LITERAL_SCALAR_STYLE => ScalarStyle::Literal,
-                sys::YAML_FOLDED_SCALAR_STYLE => ScalarStyle::Folded,
-                sys::YAML_ANY_SCALAR_STYLE | _ => unreachable!(),
-            },
-            repr: if let Cow::Borrowed(input) = input {
-                Some(&input[sys.start_mark.index as usize..sys.end_mark.index as usize])
+        SaferEventData::Scalar {
+            anchor,
+            tag,
+            value,
+            style,
+            ..
+        } => {
+            let anchor_opt = anchor.map(|a| Anchor(a.into_bytes().into_boxed_slice()));
+            let tag_opt = tag.map(|t| Tag(t.into_bytes().into_boxed_slice()));
+            let value_bytes = value.into_bytes().into_boxed_slice();
+            let style_conv = match style {
+                SaferScalarStyle::Plain => ScalarStyle::Plain,
+                SaferScalarStyle::SingleQuoted => ScalarStyle::SingleQuoted,
+                SaferScalarStyle::DoubleQuoted => ScalarStyle::DoubleQuoted,
+                SaferScalarStyle::Literal => ScalarStyle::Literal,
+                SaferScalarStyle::Folded => ScalarStyle::Folded,
+                SaferScalarStyle::Any => ScalarStyle::Plain,
+                _ => ScalarStyle::Plain,
+            };
+            let repr = if let Cow::Borrowed(input_bytes) = input {
+                let start = safer_event.start_mark.index as usize;
+                let end = safer_event.end_mark.index as usize;
+                if start < input_bytes.len() && end <= input_bytes.len() && start <= end {
+                    Some(&input_bytes[start..end])
+                } else {
+                    None
+                }
             } else {
                 None
-            },
-        }),
-        sys::YAML_SEQUENCE_START_EVENT => Event::SequenceStart(SequenceStart {
-            anchor: unsafe { optional_anchor(sys.data.sequence_start.anchor) },
-            tag: unsafe { optional_tag(sys.data.sequence_start.tag) },
-        }),
-        sys::YAML_SEQUENCE_END_EVENT => Event::SequenceEnd,
-        sys::YAML_MAPPING_START_EVENT => Event::MappingStart(MappingStart {
-            anchor: unsafe { optional_anchor(sys.data.mapping_start.anchor) },
-            tag: unsafe { optional_tag(sys.data.mapping_start.tag) },
-        }),
-        sys::YAML_MAPPING_END_EVENT => Event::MappingEnd,
-        sys::YAML_NO_EVENT => unreachable!(),
-        _ => unimplemented!(),
+            };
+            Ok(Event::Scalar(Scalar {
+                anchor: anchor_opt,
+                tag: tag_opt,
+                value: value_bytes,
+                style: style_conv,
+                repr,
+            }))
+        }
+        SaferEventData::SequenceStart { anchor, tag, .. } => {
+            let anchor_opt = anchor.map(|a| Anchor(a.into_bytes().into_boxed_slice()));
+            let tag_opt = tag.map(|t| Tag(t.into_bytes().into_boxed_slice()));
+            Ok(Event::SequenceStart(SequenceStart {
+                anchor: anchor_opt,
+                tag: tag_opt,
+            }))
+        }
+        SaferEventData::SequenceEnd => Ok(Event::SequenceEnd),
+        SaferEventData::MappingStart { anchor, tag, .. } => {
+            let anchor_opt = anchor.map(|a| Anchor(a.into_bytes().into_boxed_slice()));
+            let tag_opt = tag.map(|t| Tag(t.into_bytes().into_boxed_slice()));
+            Ok(Event::MappingStart(MappingStart {
+                anchor: anchor_opt,
+                tag: tag_opt,
+            }))
+        }
+        SaferEventData::MappingEnd => Ok(Event::MappingEnd),
     }
-}
-
-unsafe fn optional_anchor(anchor: *const u8) -> Option<Anchor> {
-    let ptr = NonNull::new(anchor as *mut i8)?;
-    let cstr = unsafe { CStr::from_ptr(ptr) };
-    Some(Anchor(Box::from(cstr.to_bytes())))
-}
-
-unsafe fn optional_tag(tag: *const u8) -> Option<Tag> {
-    let ptr = NonNull::new(tag as *mut i8)?;
-    let cstr = unsafe { CStr::from_ptr(ptr) };
-    Some(Tag(Box::from(cstr.to_bytes())))
 }
 
 impl Debug for Scalar<'_> {
@@ -174,7 +207,7 @@ impl Debug for Scalar<'_> {
 
         impl Debug for LossySlice<'_> {
             fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                cstr::debug_lossy(self.0, formatter)
+                debug::debug_lossy(self.0, formatter)
             }
         }
 
@@ -190,12 +223,6 @@ impl Debug for Scalar<'_> {
 
 impl Debug for Anchor {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        cstr::debug_lossy(&self.0, formatter)
-    }
-}
-
-impl Drop for ParserPinned<'_> {
-    fn drop(&mut self) {
-        unsafe { sys::yaml_parser_delete(&mut self.sys) }
+        debug::debug_lossy(&self.0, formatter)
     }
 }
