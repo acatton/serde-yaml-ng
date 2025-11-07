@@ -14,9 +14,9 @@ rust-version = "1.64"
 [dependencies]
 indexmap = "2.2.1"
 itoa = "1.0"
+libyaml-safer = "0.1"
 ryu = "1.0"
 serde = "1.0.195"
-unsafe-libyaml = "0.2.11"
 
 [dev-dependencies]
 indoc = "2.0"
