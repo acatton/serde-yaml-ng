@@ -1,4 +1,4 @@
-use crate::libyaml::cstr;
+use crate::libyaml::debug;
 use std::fmt::{self, Debug};
 use std::ops::Deref;
 
@@ -33,6 +33,6 @@ impl Deref for Tag {
 
 impl Debug for Tag {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        cstr::debug_lossy(&self.0, formatter)
+        debug::debug_lossy(&self.0, formatter)
     }
 }
