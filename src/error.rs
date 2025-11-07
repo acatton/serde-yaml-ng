@@ -159,7 +159,6 @@ impl From<emitter::Error> for Error {
     fn from(err: emitter::Error) -> Self {
         match err {
             emitter::Error::Libyaml(err) => Self::from(err),
-            emitter::Error::Io(err) => new(ErrorImpl::Io(err)),
         }
     }
 }

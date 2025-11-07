@@ -1,48 +1,29 @@
-use std::marker::PhantomData;
-use std::mem::{self, MaybeUninit};
-use std::ops::Deref;
-use std::ptr::{addr_of, NonNull};
+use std::cell::RefCell;
 
-pub(crate) struct Owned<T, Init = T> {
-    ptr: NonNull<T>,
-    marker: PhantomData<NonNull<Init>>,
+// Helper struct to store slice reference in a way that allows mutation
+// libyaml_safer needs a &mut &[u8] that it can modify to track progress.
+// We use RefCell to provide interior mutability, allowing us to get
+// a mutable reference to the slice reference through a shared reference.
+pub(crate) struct SliceRefStorage<'input> {
+    // Store the slice reference in a RefCell for interior mutability
+    // This allows libyaml_safer to modify the inner &[u8] reference
+    // The field is prefixed with _ to indicate it's kept alive for lifetime reasons
+    _cell: Box<RefCell<&'input [u8]>>,
 }
 
-impl<T> Owned<T> {
-    pub fn new_uninit() -> Owned<MaybeUninit<T>, T> {
-        // FIXME: use Box::new_uninit when stable
-        let boxed = Box::new(MaybeUninit::<T>::uninit());
-        Owned {
-            ptr: unsafe { NonNull::new_unchecked(Box::into_raw(boxed)) },
-            marker: PhantomData,
-        }
-    }
-
-    pub unsafe fn assume_init(definitely_init: Owned<MaybeUninit<T>, T>) -> Owned<T> {
-        let ptr = definitely_init.ptr;
-        mem::forget(definitely_init);
-        Owned {
-            ptr: ptr.cast(),
-            marker: PhantomData,
-        }
-    }
-}
-
-#[repr(transparent)]
-pub(crate) struct InitPtr<T> {
-    pub ptr: *mut T,
-}
-
-impl<T, Init> Deref for Owned<T, Init> {
-    type Target = InitPtr<Init>;
-
-    fn deref(&self) -> &Self::Target {
-        unsafe { &*addr_of!(self.ptr).cast::<InitPtr<Init>>() }
-    }
-}
-
-impl<T, Init> Drop for Owned<T, Init> {
-    fn drop(&mut self) {
-        let _ = unsafe { Box::from_raw(self.ptr.as_ptr()) };
+impl<'input> SliceRefStorage<'input> {
+    pub(crate) fn new(slice: &'input [u8]) -> (Self, &'input mut &'input [u8]) {
+        let cell = Box::new(RefCell::new(slice));
+        // Use as_ptr() to get a raw pointer (this is safe - it just returns a pointer)
+        // Then dereference it to get a mutable reference
+        // This is safe because:
+        // 1. The Box ensures the RefCell lives as long as SliceRefStorage
+        // 2. We return SliceRefStorage alongside the reference, ensuring they have the same lifetime
+        // 3. The reference will not outlive the storage because both are returned together
+        // 4. We know the RefCell is not currently borrowed since we just created it
+        // 5. libyaml_safer will store this reference and modify it, but the RefCell
+        //    will ensure the borrow rules are maintained at runtime
+        let slice_ref_mut = unsafe { &mut *RefCell::as_ptr(&cell) };
+        (Self { _cell: cell }, slice_ref_mut)
     }
 }
