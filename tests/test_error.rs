@@ -464,6 +464,46 @@ fn test_billion_laughs() {
     test_error::<BTreeMap<String, X>>(yaml, expected);
 }
 
+#[cfg(not(miri))]
+fn flat_alias_fanout_yaml(k: usize) -> String {
+    let mut yaml = String::from("a: &a [");
+    for i in 0..k {
+        if i > 0 {
+            yaml.push(',');
+        }
+        yaml.push('0');
+    }
+    yaml.push_str("]\nb: [");
+    for i in 0..k {
+        if i > 0 {
+            yaml.push(',');
+        }
+        yaml.push_str("*a");
+    }
+    yaml.push_str("]\n");
+    yaml
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_flat_alias_fanout() {
+    // A flat fan-out of aliases to one large anchor must charge the
+    // repetition limit for every expanded node, not once per alias.
+    let yaml = flat_alias_fanout_yaml(500);
+    let expected = "repetition limit exceeded";
+    test_error::<BTreeMap<String, Value>>(&yaml, expected);
+}
+
+#[cfg(not(miri))]
+#[test]
+fn test_flat_alias_fanout_within_limit() {
+    let yaml = flat_alias_fanout_yaml(20);
+    let map: BTreeMap<String, Value> = serde_yaml_ng::from_str(&yaml).unwrap();
+    assert_eq!(map["a"].as_sequence().unwrap().len(), 20);
+    assert_eq!(map["b"].as_sequence().unwrap().len(), 20);
+    assert_eq!(map["b"][0], map["a"]);
+}
+
 #[test]
 fn test_duplicate_keys() {
     let yaml = indoc! {"
